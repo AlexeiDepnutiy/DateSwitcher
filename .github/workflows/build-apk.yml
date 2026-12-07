@@ -13,7 +13,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: dateswitcher-apk-${{ github.ref }
+  group: dateswitcher-apk-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -21,8 +21,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      version: ${{ steps.package.outputs.version }
-      signing: ${{ steps.package.outputs.signing }
+      version: ${{ steps.package.outputs.version }}
+      signing: ${{ steps.package.outputs.signing }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -62,8 +62,8 @@ jobs:
       - name: Sign and verify APK
         id: package
         env:
-          APK_KEYSTORE_BASE64: ${{ secrets.DATESWITCHER_KEYSTORE_BASE64 }
-          APK_SIGNING_PASSWORD: ${{ secrets.DATESWITCHER_KEYSTORE_PASSWORD }
+          APK_KEYSTORE_BASE64: ${{ secrets.DATESWITCHER_KEYSTORE_BASE64 }}
+          APK_SIGNING_PASSWORD: ${{ secrets.DATESWITCHER_KEYSTORE_PASSWORD }}
         run: |
           umask 077
           keystore="$RUNNER_TEMP/dateswitcher.p12"
@@ -164,10 +164,10 @@ jobs:
 
       - name: Publish APK in GitHub Releases
         env:
-          GH_TOKEN: ${{ github.token }
-          GH_REPO: ${{ github.repository }
-          VERSION: ${{ needs.build.outputs.version }
-          SIGNING: ${{ needs.build.outputs.signing }
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SIGNING: ${{ needs.build.outputs.signing }}
         run: |
           tag="v$VERSION"
           if gh release view "$tag" > /dev/null 2>&1; then
