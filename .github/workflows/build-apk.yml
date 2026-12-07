@@ -1,38 +1,187 @@
 name: Build DateSwitcher APK
+
 on:
-  workflow_dispatch:
   push:
     branches: [main]
+  workflow_dispatch:
+
 permissions:
-  contents: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: dateswitcher-apk-${{ github.ref }
+  cancel-in-progress: false
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.package.outputs.version }
+      signing: ${{ steps.package.outputs.signing }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.9'
-      - name: Install Android SDK
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-      - name: Build APK
-        run: gradle --no-daemon :app:assembleDebug
-      - name: Prepare APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk DateSwitcher.apk
+
+      - name: Locate Android SDK and install missing components
+        run: |
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          build_tools="$sdk_root/build-tools/35.0.0"
+          if [[ ! -f "$sdk_root/platforms/android-35/android.jar" || ! -x "$build_tools/apksigner" ]]; then
+            sdk_manager="$(command -v sdkmanager || true)"
+            if [[ -z "$sdk_manager" ]]; then
+              sdk_manager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+            fi
+            if [[ ! -x "$sdk_manager" ]]; then
+              echo "::error::Android SDK command-line tools were not found in $sdk_root."
+              exit 1
+            fi
+            "$sdk_manager" --sdk_root="$sdk_root" 'platforms;android-35' 'build-tools;35.0.0'
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$build_tools" >> "$GITHUB_ENV"
+
+      - name: Check and build APK
+        run: gradle --no-daemon :app:lintRelease :app:assembleRelease
+
+      - name: Sign and verify APK
+        id: package
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.DATESWITCHER_KEYSTORE_BASE64 }
+          APK_SIGNING_PASSWORD: ${{ secrets.DATESWITCHER_KEYSTORE_PASSWORD }
+        run: |
+          umask 077
+          keystore="$RUNNER_TEMP/dateswitcher.p12"
+          trap 'rm -f -- "$keystore"' EXIT
+          if [[ -n "$APK_KEYSTORE_BASE64" || -n "$APK_SIGNING_PASSWORD" ]]; then
+            if [[ -z "$APK_KEYSTORE_BASE64" || -z "$APK_SIGNING_PASSWORD" ]]; then
+              echo "::error::Both DateSwitcher signing secrets must be set."
+              exit 1
+            fi
+            printf '%s' "$APK_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            signing="persistent"
+          else
+            APK_SIGNING_PASSWORD="$(openssl rand -hex 24)"
+            export APK_SIGNING_PASSWORD
+            echo "::add-mask::$APK_SIGNING_PASSWORD"
+            keytool -genkeypair -storetype PKCS12 -keystore "$keystore" \
+              -storepass:env APK_SIGNING_PASSWORD -alias dateswitcher \
+              -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=DateSwitcher'
+            signing="one-time"
+          fi
+          mkdir -p dist
+          "$ANDROID_BUILD_TOOLS/zipalign" -f -p 4 \
+            app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/DateSwitcher-aligned.apk"
+          "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-key-alias dateswitcher --ks-pass env:APK_SIGNING_PASSWORD \
+            --out dist/DateSwitcher.apk "$RUNNER_TEMP/DateSwitcher-aligned.apk"
+          "$ANDROID_BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/DateSwitcher.apk
+          "$ANDROID_BUILD_TOOLS/zipalign" -c -p 4 dist/DateSwitcher.apk
+          badging="$("$ANDROID_BUILD_TOOLS/aapt" dump badging dist/DateSwitcher.apk)"
+          if [[ "$badging" != *"package: name='com.example.dateswitcher'"* ]]; then
+            echo "::error::The compiled APK has an unexpected application ID."
+            exit 1
+          fi
+          version="$(sed -nE "s/^package: .*versionName='([^']+)'.*/\1/p" <<< "$badging")"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The compiled APK has an unexpected version."
+            exit 1
+          fi
+          (cd dist && sha256sum DateSwitcher.apk > DateSwitcher.apk.sha256)
+          printf 'version=%s\nsigning=%s\n' "$version" "$signing" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: DateSwitcher-APK
-          path: DateSwitcher.apk
-      - name: Publish APK
-        env:
-          GH_TOKEN: ${{ github.token }}
+          path: |
+            dist/DateSwitcher.apk
+            dist/DateSwitcher.apk.sha256
+          if-no-files-found: error
+
+  emulator:
+    name: Android 15 cycle and restoration
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: DateSwitcher-APK
+
+      - name: Enable hardware acceleration
         run: |
-          if gh release view v2.0 >/dev/null 2>&1; then
-            gh release upload v2.0 DateSwitcher.apk --clobber
-          else
-            gh release create v2.0 DateSwitcher.apk --title "DateSwitcher 2.0" --notes "Experimental no-root version. Requires accessibility; Samsung date picker not device-tested."
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: |
+            sha256sum --check DateSwitcher.apk.sha256
+            python3 scripts/emulator-test.py DateSwitcher.apk
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: emulator-test-results
+          path: emulator-test-results/
+          if-no-files-found: ignore
+
+  publish:
+    needs: [build, emulator]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DateSwitcher-APK
+
+      - name: Publish APK in GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }
+          GH_REPO: ${{ github.repository }
+          VERSION: ${{ needs.build.outputs.version }
+          SIGNING: ${{ needs.build.outputs.signing }
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
           fi
+          sha256sum --check DateSwitcher.apk.sha256
+          cat > release-notes.md <<'NOTES'
+          Скачайте DateSwitcher.apk, установите приложение и включите службу DateSwitcher в специальных возможностях Android. В приложении выберите нужное приложение, задайте задержку и нажмите «Старт».
+
+          GitHub Actions проверил установку APK, переключение дат, повтор цикла и восстановление даты на эмуляторе Android 15. Распознавание календаря зависит от версии One UI. Физический Samsung Galaxy A17 в этой сборке не тестировался.
+          NOTES
+          if [[ "$SIGNING" == 'one-time' ]]; then
+            printf '\nЭтот выпуск подписан отдельным ключом. Для перехода на будущий выпуск с другой подписью потребуется переустановка.\n' >> release-notes.md
+          fi
+          gh release create "$tag" DateSwitcher.apk DateSwitcher.apk.sha256 \
+            --target "$GITHUB_SHA" --title "DateSwitcher $VERSION" --notes-file release-notes.md
