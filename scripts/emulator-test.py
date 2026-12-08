@@ -2,19 +2,22 @@
 """Exercise the actual Android settings UI on an isolated Android emulator only."""
 
 import argparse
+import base64
+import os
 import re
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 
 PACKAGE = "com.example.dateswitcher"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
 SERVICE = f"{PACKAGE}/.DateService"
-OVERLAY = "DateSwitcher controls"
+PROBE = f"{PACKAGE}.check/.UiProbe"
 RECT = r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"
-DUMP_PATH = "/data/local/tmp/dateswitcher-ui.xml"
 START_DATE = "2015-01-01"
 END_DATE = "2037-12-31"
 TARGETS = (
@@ -52,18 +55,52 @@ def find_launcher():
         activity = shell(
             "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN",
             "-c", "android.intent.category.LAUNCHER", "-p", package
-        ).splitlines()[-1]
+        ).splitlines()
+        activity = activity[-1] if activity else ""
         if activity.startswith(f"{package}/"):
             return package, label, activity
     raise RuntimeError("No compatible Clock or Calculator launcher is installed on this image")
 
 
+def build_and_install_probe():
+    sdk_home = os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"]
+    sdk = Path(sdk_home)
+    tools = sdk / "build-tools" / "35.0.0"
+    platform = sdk / "platforms" / "android-35" / "android.jar"
+    source = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="dateswitcher-probe-") as workdir:
+        work = Path(workdir)
+        unsigned = work / "probe-unsigned.apk"
+        aligned = work / "probe-aligned.apk"
+        signed = work / "probe.apk"
+        key = work / "probe.jks"
+        subprocess.run(["javac", "-encoding", "UTF-8", "--release", "8", "-classpath", platform,
+                        "-d", work, source / "UiProbe.java"], check=True)
+        subprocess.run([tools / "d8", "--lib", platform, "--min-api", "35", "--output", work,
+                        work / "com/example/dateswitcher/check/UiProbe.class"], check=True)
+        subprocess.run([tools / "aapt2", "link", "-o", unsigned, "-I", platform, "--manifest",
+                        source / "probe-manifest.xml"], check=True)
+        with zipfile.ZipFile(unsigned, "a") as archive:
+            archive.write(work / "classes.dex", "classes.dex")
+        subprocess.run([tools / "zipalign", "-f", "4", unsigned, aligned], check=True)
+        subprocess.run(["keytool", "-genkeypair", "-keystore", key, "-storepass", "android",
+                        "-keypass", "android", "-alias", "probe", "-keyalg", "RSA", "-dname",
+                        "CN=DateSwitcher Emulator Probe", "-validity", "1000"], check=True)
+        subprocess.run([tools / "apksigner", "sign", "--ks", key, "--ks-pass", "pass:android",
+                        "--out", signed, aligned], check=True)
+        adb("install", "-r", str(signed))
+
+
+def snapshot():
+    result = shell("am", "instrument", "-w", "-r", PROBE)
+    encoded = re.search(r"(?m)^INSTRUMENTATION_RESULT: snapshot=(\S+)$", result)
+    if encoded is None:
+        raise RuntimeError(f"No UI snapshot returned: {result}")
+    return base64.b64decode(encoded.group(1))
+
+
 def dump_ui():
-    shell("rm", "-f", DUMP_PATH)
-    result = shell("uiautomator", "dump", DUMP_PATH)
-    if "dumped to" not in result.lower():
-        return ()
-    return list(ET.fromstring(shell("cat", DUMP_PATH)).iter("node"))
+    return list(ET.fromstring(snapshot()).iter("node"))
 
 
 def ui_element(description, predicate):
@@ -74,11 +111,16 @@ def ui_element(description, predicate):
     )
 
 
-def by_label(label):
+def by_label(label, *, enabled=False, overlay=False, alternate=None):
+    labels = {label.casefold()}
+    if alternate:
+        labels.add(alternate.casefold())
     return ui_element(
         f"visible UI label {label!r}",
-        lambda node: label.casefold() in (
-            node.get("text", "").casefold(), node.get("content-desc", "").casefold()
+        lambda node: (
+            (not enabled or node.get("enabled") == "true")
+            and (not overlay or node.get("overlay") == "true")
+            and (node.get("text", "").casefold() in labels or node.get("content-desc", "").casefold() in labels)
         ),
     )
 
@@ -104,29 +146,6 @@ def phase(package, date):
     return shell("date", "+%F") == date and foreground(package)
 
 
-def overlay_frame():
-    windows = shell("dumpsys", "window", "-a", "windows")
-    for section in re.split(r"(?m)^\s+Window #\d+ ", windows):
-        if not section.splitlines() or OVERLAY not in section.splitlines()[0]:
-            continue
-        if "mHasSurface=true" not in section:
-            continue
-        match = re.search(r"\b(?:frame|mFrame)=" + RECT, section)
-        if match:
-            return tuple(map(int, match.groups()))
-    return None
-
-
-def tap_overlay(*, stop):
-    left, top, right, bottom = wait_for("floating controls window", overlay_frame, seconds=10)
-    density_line = shell("wm", "density").splitlines()[-1]
-    density_scale = int(density_line.rsplit(":", 1)[1]) / 160
-    # The bottom row is 48dp high, with Continue on the left and Stop on the right.
-    x = left + int((right - left) * (0.79 if stop else 0.30))
-    y = max(top, bottom - round(25 * density_scale))
-    tap(x, y)
-
-
 def restore_date_after(start_epoch, start_tick):
     estimated_epoch = start_epoch + int(time.monotonic() - start_tick)
     return shell("date", "-d", f"@{estimated_epoch}", "+%F")
@@ -147,9 +166,8 @@ def capture_failure(directory):
         except (OSError, subprocess.SubprocessError) as error:
             print(f"Could not capture {name}: {error}", flush=True)
     try:
-        dump_ui()
-        (directory / "screen.xml").write_text(shell("cat", DUMP_PATH), encoding="utf-8")
-    except (OSError, ET.ParseError, subprocess.SubprocessError) as error:
+        (directory / "screen.xml").write_bytes(snapshot())
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Could not capture screen.xml: {error}", flush=True)
 
 
@@ -157,6 +175,7 @@ def run(apk):
     shell("input", "keyevent", "KEYCODE_WAKEUP")
     shell("wm", "dismiss-keyguard")
     adb("install", "-r", str(apk))
+    build_and_install_probe()
 
     # CI setup equivalent to enabling the service in Settings. DateSwitcher changes every tested
     # date itself using the system screen.
@@ -170,7 +189,7 @@ def run(apk):
     wait_for(f"{label} opens standalone", lambda: foreground(target), seconds=15)
     shell("am", "start", "-W", "-n", ACTIVITY)
     tap_element(by_label("Выбрать приложение"))
-    tap_element(by_label(label))
+    tap_element(by_label(label, alternate=f"{label}\n{target}"))
     delay = ui_element(
         "first-run delay field",
         lambda node: node.get("class") == "android.widget.EditText" and node.get("package") == PACKAGE,
@@ -185,10 +204,7 @@ def run(apk):
         lambda node: node.get("class") == "android.widget.EditText" and node.get("text") == "15",
     )
     shell("input", "keyevent", "KEYCODE_BACK")
-    start = by_label("Старт")
-    # UiAutomator detaches before the service starts its cycle, so it cannot suppress the service
-    # while that service drives the Settings UI. All running-state checks use read-only dumps.
-    time.sleep(0.75)
+    start = by_label("Старт", enabled=True)
     start_epoch = int(shell("date", "+%s"))
     start_tick = time.monotonic()
     tap_element(start)
@@ -198,17 +214,21 @@ def run(apk):
     time.sleep(2)
     if not phase(target, END_DATE):
         raise RuntimeError("Second launch changed date or left the target before Continue")
-    tap_overlay(stop=False)
+    tap_element(by_label("Продолжить", enabled=True, overlay=True))
     wait_for(f"Continue opens {label} at {START_DATE}", lambda: phase(target, START_DATE))
     wait_for(f"second cycle opens {label} at {END_DATE}", lambda: phase(target, END_DATE))
-    tap_overlay(stop=True)
+    tap_element(by_label("Стоп", enabled=True, overlay=True))
     wait_for(
         "Stop restores the actual date and automatic time",
         lambda: foreground(PACKAGE)
         and shell("settings", "get", "global", "auto_time") == "1"
         and shell("date", "+%F") == restore_date_after(start_epoch, start_tick),
     )
-    wait_for("floating controls disappear", lambda: overlay_frame() is None, seconds=10)
+    wait_for(
+        "floating controls disappear",
+        lambda: not any(node.get("overlay") == "true" for node in dump_ui()),
+        seconds=10,
+    )
     by_label("Выполнено циклов: 2")
 
 

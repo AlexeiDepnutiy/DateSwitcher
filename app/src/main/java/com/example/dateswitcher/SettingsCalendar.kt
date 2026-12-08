@@ -35,11 +35,12 @@ internal class SettingsCalendar(private val service: AccessibilityService) {
         val automaticRow = ui.firstOrNull {
             it.matches("Set time automatically", "Automatic date and time", "Automatic date & time", "Автоматическая дата и время",
                 "Автоматические дата и время", "Автоматическая установка даты и времени",
-                "Автонастройка даты и времени", "Автоустановка даты и времени", "Automaatne kuupäev ja kellaaeg") ||
+                "Автонастройка даты и времени", "Автоустановка даты и времени", "Автоопределение времени",
+                "Устанавливать время автоматически", "Automaatne kuupäev ja kellaaeg") ||
                 it.id in setOf("auto_time", "auto_date_time", "auto_date_and_time")
         }
         val dateRow = ui.firstOrNull {
-            it.matches("Set date", "Установить дату", "Установка даты", "Задать дату", "Дата", "Määra kuupäev") ||
+            it.matches("Set date", "Установить дату", "Установка даты", "Задать дату", "Настроить дату", "Дата", "Määra kuupäev") ||
                 it.id in setOf("date", "set_date")
         }
         val datePage = dateRow != null || ui.any { it.matches("Date & time", "Date and time", "Дата и время", "Kuupäev ja kellaaeg") }
@@ -197,7 +198,8 @@ internal class SettingsCalendar(private val service: AccessibilityService) {
         var clickable: Node? = node
         repeat(if (walkParents) 4 else 1) {
             val candidate = clickable ?: return@repeat
-            if (candidate.isClickable && candidate.isEnabled && candidate.performAction(Node.ACTION_CLICK)) return true
+            val canClick = candidate.isClickable || Node.AccessibilityAction.ACTION_CLICK in candidate.actionList
+            if (canClick && candidate.isEnabled && candidate.performAction(Node.ACTION_CLICK)) return true
             clickable = candidate.parent
         }
         val bounds = Rect().apply { node.getBoundsInScreen(this) }

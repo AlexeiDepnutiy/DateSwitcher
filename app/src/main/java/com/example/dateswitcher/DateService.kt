@@ -64,6 +64,7 @@ class DateService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        cycles = getSharedPreferences("config", MODE_PRIVATE).getLong("cycles", 0L)
         if (clock.pending) report("После прерывания требуется восстановить дату")
     }
 
@@ -100,7 +101,7 @@ class DateService : AccessibilityService() {
         }
         targetApp = app
         firstDuration = seconds * 1_000L
-        cycles = 0
+        recordCycles(0)
         stopReason = ""
         changeDate(Phase.FIRST_DATE, leaveApp = false)
     }
@@ -196,7 +197,7 @@ class DateService : AccessibilityService() {
                 report(FIRST_DATE.format(DATE_FORMAT))
                 schedule(firstDuration)
             } else {
-                cycles++
+                recordCycles(cycles + 1)
                 phase = Phase.WAITING
                 report(SECOND_DATE.format(DATE_FORMAT))
             }
@@ -324,6 +325,11 @@ class DateService : AccessibilityService() {
     private fun schedule(delay: Long) {
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, delay)
+    }
+
+    private fun recordCycles(completed: Long) {
+        cycles = completed
+        getSharedPreferences("config", MODE_PRIVATE).edit().putLong("cycles", completed).apply()
     }
 
     private fun report(message: String) {
