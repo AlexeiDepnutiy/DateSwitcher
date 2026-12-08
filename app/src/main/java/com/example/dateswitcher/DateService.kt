@@ -3,7 +3,7 @@ package com.example.dateswitcher
 import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.Intent
-import android.content.res.GradientDrawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Handler
