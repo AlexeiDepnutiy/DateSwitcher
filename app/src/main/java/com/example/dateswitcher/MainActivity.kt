@@ -182,7 +182,7 @@ class MainActivity : Activity() {
             else -> service.status.ifBlank { "Готово к запуску." }
         }
         if (serviceStatus.text.toString() != message) serviceStatus.text = message
-        counter.text = "Выполнено циклов: " + (service?.cycles ?: 0L)
+        counter.text = "Выполнено циклов: " + (service?.cycles ?: config.getLong("cycles", 0L))
     }
 
     private fun startCycle() {
